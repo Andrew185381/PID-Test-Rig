@@ -19,4 +19,4 @@ Before deploying control algorithms to an autonomous quadcopter, they must be va
 ## Getting Started
 1. Clone this repository.
 2. Install dependencies: `pip install numpy matplotlib`
-3. Run the visualizer: `python anomaly_visualizer.py`
+3. Run the visualizer: `python telemetry/anomaly_visualizer.py`
