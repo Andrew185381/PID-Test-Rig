@@ -34,9 +34,24 @@ constexpr float ACCEL_LSB_PER_G = 4096.0f;  // +/-8 g range
 constexpr float STANDARD_GRAVITY = 9.80665f;  // m/s^2 per g
 constexpr float GYRO_LSB_PER_DPS = 65.5f;   // +/-500 deg/s range
 
+// Spare GPIO toggled once per control cycle, for measuring timing on a
+// scope. Avoids strapping pins (0, 3, 45, 46), I2C (8, 9), USB (19, 20)
+// and the Super Mini's RGB LED (48).
+constexpr int SCOPE_PIN = 4;
+
+// 400 kHz "fast mode" I2C. A 14-byte read takes about 0.4 ms instead of
+// about 1.6 ms at the 100 kHz default, leaving room in a 2.5 ms cycle.
+constexpr uint32_t I2C_FREQ_HZ = 400000UL;
+
 // ---- Timing (microseconds) ----
-constexpr uint32_t SAMPLE_PERIOD_US = 20000UL;   // 1 s / 50 Hz
-constexpr uint32_t ERROR_PERIOD_US = 1000000UL;  // 1 s
+constexpr uint32_t LOOP_PERIOD_US = 2500UL;           // 1 s / 400 Hz
+constexpr uint32_t MAX_DT_US = 4UL * LOOP_PERIOD_US;  // dt cap after missed reads
+constexpr uint32_t ERROR_PERIOD_US = 1000000UL;       // 1 s
+
+// ---- Control loop ----
+constexpr uint8_t PRINT_EVERY_N_CYCLES = 8;    // 400 Hz / 8 = 50 Hz output
+constexpr uint16_t CALIBRATION_SAMPLES = 400;  // 1 s at 400 Hz
+constexpr float FILTER_ALPHA = 0.98f;          // Weight on the gyro path
 
 // ---- Math ----
 constexpr float RAD_TO_DEG_F = 180.0f / static_cast<float>(PI);
@@ -44,18 +59,40 @@ constexpr float RAD_TO_DEG_F = 180.0f / static_cast<float>(PI);
 // ---- Types ----
 enum class ImuChip : uint8_t { Mpu6050, Mpu6500, Mpu9250Family };
 enum class ImuStatus : uint8_t { Ready, NoResponse, UnknownId, ConfigFailed };
+enum class RunState : uint8_t { WaitingForImu, Calibrating, Running };
 
 struct ImuSample {
   float ax, ay, az;  // m/s^2
-  float gx, gy, gz;  // deg/s (read now, used by the control loop later)
+  float gx, gy, gz;  // deg/s
 };
 
 // ---- State ----
 ImuStatus imuStatus = ImuStatus::NoResponse;
 ImuChip imuChip = ImuChip::Mpu6050;
 uint8_t lastWhoAmI = 0;
-uint32_t lastSampleUs = 0;
-uint32_t lastErrorUs = 0;
+RunState runState = RunState::WaitingForImu;
+
+// Timing
+uint32_t lastCycleUs = 0;       // Scheduled start of the latest cycle
+uint32_t lastErrorUs = 0;       // Last error message / IMU retry
+uint32_t lastGoodSampleUs = 0;  // Start of the cycle with the last good read
+uint32_t overrunCount = 0;      // Cycles whose work took longer than 2500 us
+
+// Calibration
+uint16_t calibrationCount = 0;
+float gyroRateSum = 0.0f;   // Sum of raw X-axis rates (deg/s)
+float accelPitchSum = 0.0f; // Sum of raw accel pitch (deg)
+float gyroBiasDps = 0.0f;   // Subtracted from every later X-axis rate
+float pitchTareDeg = 0.0f;  // Subtracted from every later accel pitch
+
+// Filter outputs (latest values, printed at 50 Hz)
+float accelPitchDeg = 0.0f;  // Tared accelerometer pitch
+float gyroRateDps = 0.0f;    // Bias-corrected X-axis rate
+float angleDeg = 0.0f;       // Complementary filter estimate
+
+// Output
+uint8_t printDivider = 0;
+bool scopeLevel = false;
 
 // ---- I2C helpers ----
 
@@ -222,31 +259,87 @@ static void printImuError() {
   }
 }
 
-// Read one sample and print t_us,ax,ay,az,pitch_deg, or an error line.
-static void sampleAndPrint() {
-  // Timestamp just before the read, so it marks when we asked for the data.
-  const uint32_t tUs = micros();
+// One CSV line: t_us,accel_pitch,gyro_rate,filtered_angle,overruns
+static void printTelemetry(uint32_t tUs) {
+  Serial.print(tUs);
+  Serial.print(',');
+  Serial.print(accelPitchDeg, 3);
+  Serial.print(',');
+  Serial.print(gyroRateDps, 3);
+  Serial.print(',');
+  Serial.print(angleDeg, 3);
+  Serial.print(',');
+  Serial.println(overrunCount);
+}
 
-  ImuSample s;
-  if (!readImu(s)) {
-    Serial.println("# I2C read error");  // Never print stale or partial data
+// ---- Estimation ----
+
+// Tilt about the X axis from gravity's direction, before the tare.
+// Only a true tilt when the rig is not accelerating.
+static float rawAccelPitchDeg(const ImuSample &s) {
+  return atan2f(s.ay, s.az) * RAD_TO_DEG_F;
+}
+
+static void beginCalibration() {
+  calibrationCount = 0;
+  gyroRateSum = 0.0f;
+  accelPitchSum = 0.0f;
+  runState = RunState::Calibrating;
+  Serial.println("# Calibrating: hold the rig level and still");
+}
+
+// Add one sample. After CALIBRATION_SAMPLES, store bias and tare, then run.
+static void calibrationStep(const ImuSample &s) {
+  gyroRateSum += s.gx;
+  accelPitchSum += rawAccelPitchDeg(s);
+  ++calibrationCount;
+  if (calibrationCount < CALIBRATION_SAMPLES) {
     return;
   }
 
-  // Tilt from gravity's direction. atan2 keeps the correct quadrant and is
-  // safe when az is 0. This is only a true tilt when the rig is not shaking.
-  const float pitchDeg = atan2f(s.ay, s.az) * RAD_TO_DEG_F;
+  const float n = static_cast<float>(CALIBRATION_SAMPLES);
+  // A still gyro should read 0. Whatever it reads on average is its bias.
+  gyroBiasDps = gyroRateSum / n;
+  // The average tilt while held level is the mounting offset.
+  pitchTareDeg = accelPitchSum / n;
+  // After the tare, the average level reading is 0 by definition.
+  angleDeg = 0.0f;
 
-  Serial.print(tUs);
-  Serial.print(',');
-  Serial.print(s.ax, 4);
-  Serial.print(',');
-  Serial.print(s.ay, 4);
-  Serial.print(',');
-  Serial.print(s.az, 4);
-  Serial.print(',');
-  Serial.println(pitchDeg, 3);
+  Serial.print("# Calibration done: gyro_x_bias_dps=");
+  Serial.print(gyroBiasDps, 4);
+  Serial.print(", pitch_tare_deg=");
+  Serial.println(pitchTareDeg, 4);
+
+  printDivider = 0;
+  runState = RunState::Running;
 }
+
+// One complementary filter update.
+static void filterStep(const ImuSample &s, uint32_t dtUs) {
+  accelPitchDeg = rawAccelPitchDeg(s) - pitchTareDeg;
+  // gx is rotation about X, the same axis atan2(ay, az) measures.
+  gyroRateDps = s.gx - gyroBiasDps;
+
+  // A long gap (several failed reads) would stretch one rate reading over
+  // too much time, so dt is capped. The accel term then corrects the rest.
+  const uint32_t usedDtUs = (dtUs > MAX_DT_US) ? MAX_DT_US : dtUs;
+  const float dtS = static_cast<float>(usedDtUs) * 1.0e-6f;
+
+  // Complementary filter:
+  //   angle + rate * dt  -> gyro path: integrate rotation since last cycle.
+  //                         Smooth and fast, but bias error makes it drift.
+  //   accelPitchDeg      -> accel path: absolute angle from gravity.
+  //                         Never drifts, but noisy and upset by vibration.
+  //   alpha = 0.98       -> each cycle keep 98% gyro path, blend in 2% accel.
+  //                         Time constant tau = alpha * dt / (1 - alpha)
+  //                         = 0.98 * 0.0025 / 0.02 = about 0.12 s.
+  //                         Faster than tau: trust the gyro.
+  //                         Slower than tau: trust the accelerometer.
+  angleDeg = FILTER_ALPHA * (angleDeg + gyroRateDps * dtS) +
+             (1.0f - FILTER_ALPHA) * accelPitchDeg;
+}
+
+// ---- Arduino entry points ----
 
 void setup() {
   // Start USB serial. The baud rate is ignored on native USB but matches
@@ -256,15 +349,22 @@ void setup() {
   // Never wait for the PC to read: drop output instead of stalling the loop.
   Serial.setTxTimeoutMs(0);
 
-  // Start I2C on our chosen pins (100 kHz default). Allocates Wire's
-  // buffers once, here, never in loop().
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  // Drive the scope pin as a push-pull output, starting low.
+  pinMode(SCOPE_PIN, OUTPUT);
+  digitalWrite(SCOPE_PIN, LOW);
+
+  // Start I2C on our chosen pins at 400 kHz. Allocates Wire's buffers once,
+  // here, never in loop().
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQ_HZ);
 
   startImu();
+  if (imuStatus == ImuStatus::Ready) {
+    beginCalibration();
+  }
 
-  // Start both timers now, so setup time does not count as lateness.
+  // Start the timers now, so setup time does not count as lateness.
   const uint32_t nowUs = micros();
-  lastSampleUs = nowUs;
+  lastCycleUs = nowUs;
   lastErrorUs = nowUs;
 }
 
@@ -272,15 +372,58 @@ void loop() {
   // Read the chip's microsecond clock once, so this pass uses one "now".
   const uint32_t nowUs = micros();
 
-  if (imuStatus != ImuStatus::Ready) {
+  if (runState == RunState::WaitingForImu) {
     if (periodElapsed(nowUs, lastErrorUs, ERROR_PERIOD_US)) {
       printImuError();
       startImu();  // Retry once per second, e.g. after fixing a loose wire
+      if (imuStatus == ImuStatus::Ready) {
+        beginCalibration();
+        lastCycleUs = micros();
+      }
     }
     return;
   }
 
-  if (periodElapsed(nowUs, lastSampleUs, SAMPLE_PERIOD_US)) {
-    sampleAndPrint();
+  if (!periodElapsed(nowUs, lastCycleUs, LOOP_PERIOD_US)) {
+    return;  // Not time for the next 400 Hz cycle yet
+  }
+
+  // ---- One 400 Hz control cycle starts here ----
+
+  // Flip the scope pin: one edge per cycle, so a full wave is two cycles.
+  scopeLevel = !scopeLevel;
+  digitalWrite(SCOPE_PIN, scopeLevel ? HIGH : LOW);
+
+  ImuSample s;
+  const bool readOk = readImu(s);
+  if (readOk) {
+    // Measured time since the last good sample: the real dt, not 2500 us.
+    const uint32_t dtUs = nowUs - lastGoodSampleUs;
+    lastGoodSampleUs = nowUs;
+
+    if (runState == RunState::Calibrating) {
+      calibrationStep(s);  // Failed reads are skipped, not counted
+    } else {
+      filterStep(s, dtUs);
+    }
+  }
+
+  if (runState == RunState::Running) {
+    ++printDivider;
+    if (printDivider >= PRINT_EVERY_N_CYCLES) {
+      printDivider = 0;
+      if (readOk) {
+        printTelemetry(nowUs);
+      } else {
+        Serial.println("# I2C read error");  // Never print stale values
+      }
+    }
+  }
+
+  // Work time for this cycle. More than one period means the next cycle
+  // starts late, so count it.
+  const uint32_t cycleUs = micros() - nowUs;
+  if (cycleUs > LOOP_PERIOD_US) {
+    ++overrunCount;
   }
 }
